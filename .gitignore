@@ -1,0 +1,44 @@
+# Default-deny: exclude all private data, PII, resumes, trackers, raw posts, and auth state.
+*
+
+# Allowlist only audited public project assets
+!.gitignore
+!README.md
+!requirements.txt
+!.env.example
+
+!scrapers/
+!scrapers/telegram_channels.py
+!scrapers/extract_and_verify_leads.py
+!scrapers/whatsapp_channels.py
+!scrapers/whatsapp_baileys/
+!scrapers/whatsapp_baileys/fetch_channels.mjs
+!scrapers/whatsapp_baileys/package.json
+!scrapers/whatsapp_baileys/package-lock.json
+
+!tests/
+!tests/**
+
+!chats/
+!chats/telegram_channels_list.json
+!chats/telegram_channels_directory.md
+
+# Explicit safety blocks (defense in depth)
+.env
+.env.*
+!.env.example
+*.pdf
+*.tex
+*.aux
+*.log
+*.out
+*.docx
+*.db
+*.sqlite*
+*.zip
+node_modules/
+__pycache__/
+*.pyc
+.whatsapp-baileys-auth/
+.whatsapp-channels-profile/
+.playwright-mcp/
