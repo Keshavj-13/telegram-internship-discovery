@@ -82,10 +82,21 @@ class TestTelegramPipeline(unittest.TestCase):
         self.assertEqual(elig_2028, "explicitly_eligible")
         self.assertEqual(years_1, ["2027", "2028"])
 
+        for valid_2028 in (
+            "Batch: 2027, 2028 & 2029 graduates",
+            "2028 batch SDE Intern",
+            "Class of 2028 B.Tech Computer Engineering",
+            "Graduating in 2028 | Summer Intern",
+            "2027/2028 passout engineering intern",
+        ):
+            elig_v, yrs_v = leads.classify_eligibility(valid_2028)
+            self.assertEqual(elig_v, "explicitly_eligible", f"Expected eligible for: {valid_2028}")
+            self.assertIn("2028", yrs_v)
+
         elig_2027, _ = leads.classify_eligibility("Batch Eligible: 2027 graduates")
         self.assertEqual(elig_2027, "ineligible")
 
-        # False-positive regression: generic student wording or unrelated 2028 dates must stay unknown
+        # False-positive regression: degree/student wording + project launches, roadmaps, role descriptions must stay unknown
         for phrase in (
             "Pursuing B.Tech/B.E. in Computer Science",
             "Open to current students",
@@ -93,7 +104,10 @@ class TestTelegramPipeline(unittest.TestCase):
             "Software Engineering Intern - Bangalore",
             "Application Deadline: 15 Jan 2028",
             "Copyright 2028 Acme Corp - Software Intern",
-            "Target product launch 2028 | ML Intern",
+            "B.Tech intern working on our 2028 product roadmap",
+            "BE/BTech student - building next-gen 2028 AI platform",
+            "Computer Engineering degree intern | Project launch 2028",
+            "Role: Backend Intern (B.Tech) supporting 2028 infrastructure vision",
         ):
             elig, _ = leads.classify_eligibility(phrase)
             self.assertEqual(elig, "unknown", f"Expected unknown for: {phrase}")

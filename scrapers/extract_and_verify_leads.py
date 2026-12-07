@@ -219,8 +219,13 @@ def resolve_url(url: str) -> dict[str, Any]:
         }
 
 
-GRAD_CONTEXT_RE = re.compile(
-    r"\b(batch|eligib\w*|graduat\w*|pass\s*-?\s*out\w*|class\s+of|b\.?\s*tech|b\.?\s*e\b|undergrad\w*|degree|cohort)\b",
+GRAD_FORWARD_RE = re.compile(
+    r"\b(?:batch(?:\s+eligible)?|eligib(?:le|ility)|class\s+of|cohort|graduat(?:ing|es?|ion)(?:\s+(?:in|year|batch))?|pass\s*-?\s*outs?|expected(?:\s+graduation)?)\b"
+    r"[:\-\s]*(?:(?:in|of|year|batch)\s+)*((?:202[3-9])(?:\s*(?:,|/|&|\band\b|\bor\b)\s*202[3-9])*)",
+    re.I,
+)
+GRAD_BACKWARD_RE = re.compile(
+    r"\b((?:202[3-9])(?:\s*(?:,|/|&|\band\b|\bor\b)\s*202[3-9])*)\s*(?:batch|graduates?|graduating|pass\s*-?\s*outs?|cohort)\b",
     re.I,
 )
 NON_GRAD_DATE_RE = re.compile(r"\b(deadline|last\s*date|closing\s*date|expires?|copyright)\b|©", re.I)
@@ -233,22 +238,16 @@ CLAUSE_SPLIT_RE = re.compile(
 
 
 def _years_in_grad_context(text: str) -> list[str]:
-    """Return graduation years (2023-2029) in graduation/batch clauses, ignoring deadline clauses."""
+    """Return years (2023-2029) explicitly tied to graduation/batch/cohort wording."""
     matched: set[str] = set()
     for clause in CLAUSE_SPLIT_RE.split(text):
         if not clause.strip():
             continue
-        if NON_GRAD_DATE_RE.search(clause) and not GRAD_CONTEXT_RE.search(clause):
+        if NON_GRAD_DATE_RE.search(clause):
             continue
-        years = BATCH_RE.findall(clause)
-        if not years:
-            continue
-        for m in BATCH_RE.finditer(clause):
-            start = max(0, m.start() - 60)
-            end = min(len(clause), m.end() + 60)
-            window = clause[start:end]
-            if GRAD_CONTEXT_RE.search(window) and not NON_GRAD_DATE_RE.search(window):
-                matched.add(m.group(1))
+        for pat in (GRAD_FORWARD_RE, GRAD_BACKWARD_RE):
+            for m in pat.finditer(clause):
+                matched.update(BATCH_RE.findall(m.group(1)))
     return sorted(matched)
 
 
