@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import html as html_lib
+import http.client
 import ipaddress
 import json
 import re
 import socket
+import ssl
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -63,37 +65,70 @@ def _is_disallowed_ip(ip_str: str) -> bool:
     )
 
 
+def resolve_public_ip(host: str, port: int) -> str:
+    """Validate host and return a single pinned public IP address (anti-DNS-rebinding)."""
+    clean_host = host.strip("[]")
+    try:
+        if _is_disallowed_ip(clean_host):
+            raise ValueError(f"Blocked private/reserved IP address: {clean_host}")
+        return clean_host
+    except ValueError as exc:
+        if str(exc).startswith("Blocked"):
+            raise
+        try:
+            infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as gai_err:
+            raise ValueError(f"DNS resolution failed for {clean_host}: {gai_err}") from gai_err
+        if not infos:
+            raise ValueError(f"No DNS records for host: {clean_host}")
+        for info in infos:
+            resolved_ip = info[4][0].split("%")[0]
+            if _is_disallowed_ip(resolved_ip):
+                raise ValueError(f"Blocked DNS resolution to private/reserved IP {resolved_ip} for {clean_host}")
+        return infos[0][4][0].split("%")[0]
+
+
 def validate_public_http_url(url: str) -> str:
     """Validate URL scheme and ensure resolved host IPs are public (SSRF protection)."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Blocked disallowed URL scheme or host: {url}")
-
-    host = parsed.hostname.strip("[]")
-    try:
-        if _is_disallowed_ip(host):
-            raise ValueError(f"Blocked private/reserved IP address: {host}")
-    except ValueError as exc:
-        if str(exc).startswith("Blocked"):
-            raise
-        # Hostname is not a raw IP literal; resolve via DNS
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        except socket.gaierror as gai_err:
-            raise ValueError(f"DNS resolution failed for {host}: {gai_err}") from gai_err
-        if not infos:
-            raise ValueError(f"No DNS records for host: {host}")
-        for info in infos:
-            resolved_ip = info[4][0].split("%")[0]
-            if _is_disallowed_ip(resolved_ip):
-                raise ValueError(f"Blocked DNS resolution to private/reserved IP {resolved_ip} for {host}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    resolve_public_ip(parsed.hostname, port)
     return url
 
 
-class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """HTTP redirect handler that validates every redirect hop against SSRF rules."""
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that pins the validated public IP at connect time."""
 
-    max_redirects = 5
+    def connect(self) -> None:
+        pinned_ip = resolve_public_ip(self.host, self.port)
+        self.sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that pins the validated public IP while preserving TLS SNI."""
+
+    def connect(self) -> None:
+        pinned_ip = resolve_public_ip(self.host, self.port)
+        raw_sock = socket.create_connection((pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+class PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(PinnedHTTPConnection, req)
+
+
+class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(PinnedHTTPSConnection, req, context=ssl.create_default_context())
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTP redirect handler enforcing max_redirections=5 and SSRF validation per hop."""
+
+    max_redirections = 5
 
     def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> urllib.request.Request | None:
         target = urljoin(req.full_url, newurl)
@@ -101,8 +136,13 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
+def build_safe_opener() -> urllib.request.OpenerDirector:
+    """Build urllib opener with DNS-pinned connections and safe redirect handling."""
+    return urllib.request.build_opener(PinnedHTTPHandler(), PinnedHTTPSHandler(), SafeRedirectHandler())
+
+
 def resolve_url(url: str) -> dict[str, Any]:
-    """Resolve redirects safely (SSRF-hardened) and check live HTTP status + closed signals."""
+    """Resolve redirects safely (DNS-pinned, SSRF-hardened) and check live HTTP status."""
     try:
         validate_public_http_url(url)
     except ValueError as exc:
@@ -115,7 +155,7 @@ def resolve_url(url: str) -> dict[str, Any]:
             "error": str(exc)[:120],
         }
 
-    opener = urllib.request.build_opener(SafeRedirectHandler())
+    opener = build_safe_opener()
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
@@ -168,17 +208,43 @@ def resolve_url(url: str) -> dict[str, Any]:
         }
 
 
+GRAD_CONTEXT_RE = re.compile(
+    r"\b(batch|eligib\w*|graduat\w*|pass\s*-?\s*out\w*|class\s+of|b\.?\s*tech|b\.?\s*e\b|undergrad\w*|degree|cohort)\b",
+    re.I,
+)
+NON_GRAD_DATE_RE = re.compile(r"\b(deadline|last\s*date|closing\s*date|expires?|copyright)\b|©", re.I)
+
+
+def _years_in_grad_context(text: str) -> list[str]:
+    """Return graduation years (2023-2029) that appear in graduation/batch eligibility context."""
+    matched: set[str] = set()
+    for line in text.splitlines():
+        years = BATCH_RE.findall(line)
+        if not years:
+            continue
+        if GRAD_CONTEXT_RE.search(line):
+            matched.update(years)
+        elif not NON_GRAD_DATE_RE.search(line):
+            # Also check 80-char window around each year mention across line breaks
+            for m in BATCH_RE.finditer(line):
+                start = max(0, m.start() - 60)
+                end = min(len(line), m.end() + 60)
+                if GRAD_CONTEXT_RE.search(line[start:end]):
+                    matched.add(m.group(1))
+    return sorted(matched)
+
+
 def classify_eligibility(text: str) -> tuple[str, list[str]]:
-    """Conservatively classify 2028 eligibility: unknown unless 2028 is explicitly stated."""
-    years = sorted(set(BATCH_RE.findall(text)))
+    """Conservatively classify 2028 eligibility: unknown unless 2028 is stated in grad/batch context."""
+    grad_years = _years_in_grad_context(text)
     low = text.lower()
-    if "2028" in years:
-        return "explicitly_eligible", years
-    if years and "2028" not in years:
-        return "ineligible", years
+    if "2028" in grad_years:
+        return "explicitly_eligible", grad_years
+    if grad_years and "2028" not in grad_years:
+        return "ineligible", grad_years
     if "experienced" in low or "years of experience" in low or "2+ years" in low or "3+ years" in low or "phd only" in low:
-        return "ineligible", years
-    return "unknown", years
+        return "ineligible", grad_years
+    return "unknown", grad_years
 
 
 def extract_deadline(text: str) -> str:

@@ -1,9 +1,11 @@
 """Unit and regression tests for Telegram scraping, SSRF safety, eligibility, and persistence."""
 
 import json
+import socket
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -80,12 +82,15 @@ class TestTelegramPipeline(unittest.TestCase):
         elig_2027, _ = leads.classify_eligibility("Batch Eligible: 2027 graduates")
         self.assertEqual(elig_2027, "ineligible")
 
-        # False-positive regression: generic student wording without 2028 must stay unknown
+        # False-positive regression: generic student wording or unrelated 2028 dates must stay unknown
         for phrase in (
             "Pursuing B.Tech/B.E. in Computer Science",
             "Open to current students",
             "All college students can apply",
             "Software Engineering Intern - Bangalore",
+            "Application Deadline: 15 Jan 2028",
+            "Copyright 2028 Acme Corp - Software Intern",
+            "Target product launch 2028 | ML Intern",
         ):
             elig, _ = leads.classify_eligibility(phrase)
             self.assertEqual(elig, "unknown", f"Expected unknown for: {phrase}")
@@ -119,9 +124,69 @@ class TestTelegramPipeline(unittest.TestCase):
 
         # Redirect to loopback must be blocked by SafeRedirectHandler
         handler = leads.SafeRedirectHandler()
+        self.assertEqual(handler.max_redirections, 5)
         req = urllib.request.Request("https://example.com/start")
         with self.assertRaises(ValueError):
             handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
+
+    def test_dns_rebinding_pinned_connection(self) -> None:
+        # Simulate DNS returning public IP on first lookup and loopback on second (rebinding)
+        public_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        rebound_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        conn = leads.PinnedHTTPConnection("rebind.example", 80, timeout=5)
+        with (
+            mock.patch.object(leads.socket, "getaddrinfo", side_effect=[public_addr, rebound_addr]) as mock_dns,
+            mock.patch.object(leads.socket, "create_connection", return_value=mock.MagicMock()) as mock_conn,
+        ):
+            conn.connect()
+            # PinnedHTTPConnection resolves once and connects directly to the pinned public IP (not hostname)
+            self.assertEqual(mock_dns.call_count, 1)
+            mock_conn.assert_called_once_with(("93.184.216.34", 80), 5, None)
+
+        # If DNS resolves to private/loopback IP, connection is blocked before create_connection
+        conn_bad = leads.PinnedHTTPConnection("evil.example", 80, timeout=5)
+        with (
+            mock.patch.object(leads.socket, "getaddrinfo", return_value=rebound_addr),
+            mock.patch.object(leads.socket, "create_connection") as mock_conn_bad,
+        ):
+            with self.assertRaises(ValueError):
+                conn_bad.connect()
+            mock_conn_bad.assert_not_called()
+
+    def test_actual_redirect_chain_limit_and_hop_ssrf(self) -> None:
+        import email.message
+        import io
+
+        opener = leads.build_safe_opener()
+        hop_count = 0
+
+        def make_302(url: str, location: str) -> urllib.response.addinfourl:
+            headers = email.message.Message()
+            headers["Location"] = location
+            resp = urllib.response.addinfourl(io.BytesIO(b""), headers, url, 302)
+            resp.msg = "Found"
+            return resp
+
+        def fake_https_open(req: urllib.request.Request) -> urllib.response.addinfourl:
+            nonlocal hop_count
+            hop_count += 1
+            return make_302(req.full_url, f"https://93.184.216.34/hop{hop_count}")
+
+        with mock.patch.object(leads.PinnedHTTPSHandler, "https_open", side_effect=fake_https_open):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                opener.open(urllib.request.Request("https://93.184.216.34/hop0"), timeout=5)
+            self.assertEqual(ctx.exception.code, 302)
+            # Initial request + 5 redirects = 6 total attempts before max_redirections=5 aborts
+            self.assertEqual(hop_count, 6)
+
+        # Redirect hop pointing to link-local metadata IP must be blocked before opening
+        with mock.patch.object(
+            leads.PinnedHTTPSHandler,
+            "https_open",
+            side_effect=lambda req: make_302(req.full_url, "http://169.254.169.254/latest/meta-data/"),
+        ):
+            with self.assertRaises(ValueError):
+                opener.open(urllib.request.Request("https://93.184.216.34/start"), timeout=5)
 
     def test_incremental_failure_preserves_cursor(self) -> None:
         prev = {"last_post_num": 500, "last_post_ts": "2026-12-06T00:00:00+00:00", "consecutive_failures": 1}
