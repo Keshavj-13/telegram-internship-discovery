@@ -220,7 +220,7 @@ def resolve_url(url: str) -> dict[str, Any]:
 
 
 GRAD_FORWARD_RE = re.compile(
-    r"\b(?:batch(?:\s+eligible)?|eligib(?:le|ility)|class\s+of|cohort|graduat(?:ing|es?|ion)(?:\s+(?:in|year|batch))?|pass\s*-?\s*outs?|expected(?:\s+graduation)?)\b"
+    r"\b(?:eligible\s+batch|batch(?:\s+eligib(?:le|ility))?|eligibility\s+for\s+(?:the\s+)?batch|class\s+of|cohort|graduat(?:ing|es?|ion)(?:\s+(?:in|year|batch))?|pass\s*-?\s*outs?|expected(?:\s+graduation)?)\b"
     r"[:\-\s]*(?:(?:in|of|year|batch)\s+)*((?:202[3-9])(?:\s*(?:,|/|&|\band\b|\bor\b)\s*202[3-9])*)",
     re.I,
 )

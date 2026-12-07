@@ -88,6 +88,8 @@ class TestTelegramPipeline(unittest.TestCase):
             "Class of 2028 B.Tech Computer Engineering",
             "Graduating in 2028 | Summer Intern",
             "2027/2028 passout engineering intern",
+            "Eligible batch: 2028 graduates",
+            "Batch eligibility: 2028 graduates",
         ):
             elig_v, yrs_v = leads.classify_eligibility(valid_2028)
             self.assertEqual(elig_v, "explicitly_eligible", f"Expected eligible for: {valid_2028}")
@@ -108,6 +110,9 @@ class TestTelegramPipeline(unittest.TestCase):
             "BE/BTech student - building next-gen 2028 AI platform",
             "Computer Engineering degree intern | Project launch 2028",
             "Role: Backend Intern (B.Tech) supporting 2028 infrastructure vision",
+            "Eligibility: 2028 | SDE Intern",
+            "Eligible: 2028 | SDE Intern",
+            "Age eligibility: 2028 | SDE Intern",
         ):
             elig, _ = leads.classify_eligibility(phrase)
             self.assertEqual(elig, "unknown", f"Expected unknown for: {phrase}")
