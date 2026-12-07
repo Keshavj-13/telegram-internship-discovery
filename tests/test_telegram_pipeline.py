@@ -1,6 +1,9 @@
 """Unit and regression tests for Telegram scraping, SSRF safety, eligibility, and persistence."""
 
+import email.message
+import io
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -95,6 +98,17 @@ class TestTelegramPipeline(unittest.TestCase):
             elig, _ = leads.classify_eligibility(phrase)
             self.assertEqual(elig, "unknown", f"Expected unknown for: {phrase}")
 
+        # Same-line deadline/graduation contamination regression
+        mixed = "Batch Eligible: 2027 graduates | Deadline: 15 Jan 2028"
+        elig_mixed, years_mixed = leads.classify_eligibility(mixed)
+        self.assertEqual(elig_mixed, "ineligible")
+        self.assertEqual(years_mixed, ["2027"])
+
+        mixed_comma = "Batch Eligible: 2027 graduates, Deadline: 15 Jan 2028"
+        elig_comma, years_comma = leads.classify_eligibility(mixed_comma)
+        self.assertEqual(elig_comma, "ineligible")
+        self.assertEqual(years_comma, ["2027"])
+
         self.assertEqual(leads.extract_deadline("Deadline: 20 Dec 2026\nLocation: India"), "20 Dec 2026")
 
     def test_source_quality_score(self) -> None:
@@ -110,6 +124,7 @@ class TestTelegramPipeline(unittest.TestCase):
         blocked = [
             "http://127.0.0.1:8080/admin",
             "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/cgnat",
             "http://10.0.0.1/internal",
             "http://192.168.1.1/",
             "file:///etc/passwd",
@@ -153,10 +168,34 @@ class TestTelegramPipeline(unittest.TestCase):
                 conn_bad.connect()
             mock_conn_bad.assert_not_called()
 
-    def test_actual_redirect_chain_limit_and_hop_ssrf(self) -> None:
-        import email.message
-        import io
+        # Full resolve_url DNS rebinding between initial validation and connect()
+        with (
+            mock.patch.object(leads.socket, "getaddrinfo", side_effect=[public_addr, rebound_addr]),
+            mock.patch.object(leads.socket, "create_connection") as mock_conn_rebind,
+        ):
+            res = leads.resolve_url("https://rebind.example/job")
+            self.assertEqual(res["http_status"], 0)
+            self.assertIn("Blocked", res["error"])
+            mock_conn_rebind.assert_not_called()
 
+    def test_env_proxy_disabled(self) -> None:
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9999", "HTTPS_PROXY": "http://127.0.0.1:9999"}):
+            opener = leads.build_safe_opener()
+            seen_req: list[urllib.request.Request] = []
+
+            def capture_open(req: urllib.request.Request) -> urllib.response.addinfourl:
+                seen_req.append(req)
+                resp = urllib.response.addinfourl(io.BytesIO(b"<html><title>OK</title></html>"), email.message.Message(), req.full_url, 200)
+                resp.msg = "OK"
+                return resp
+
+            with mock.patch.object(leads.PinnedHTTPSHandler, "https_open", side_effect=capture_open):
+                opener.open(urllib.request.Request("https://93.184.216.34/test"), timeout=5)
+            self.assertEqual(len(seen_req), 1)
+            self.assertEqual(seen_req[0].host, "93.184.216.34")
+            self.assertNotIn("http_proxy", seen_req[0].headers)
+
+    def test_actual_redirect_chain_limit_and_hop_ssrf(self) -> None:
         opener = leads.build_safe_opener()
         hop_count = 0
 

@@ -52,11 +52,17 @@ SHORTENER_DOMAINS = ("bit.ly", "tinyurl.com", "t.co", "rb.gy", "cutt.ly", "ow.ly
 BAD_REDIRECT_DOMAINS = ("whatsapp.com", "t.me", "telegram.me", "youtube.com", "instagram.com", "facebook.com")
 
 
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_disallowed_ip(ip_str: str) -> bool:
-    """Return True if IP is private, loopback, link-local, multicast, reserved, or unspecified."""
+    """Return True if IP is not globally routable (private, CGNAT, loopback, link-local, etc.)."""
     addr = ipaddress.ip_address(ip_str)
+    if addr.version == 4 and addr in CGNAT_NET:
+        return True
     return (
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
@@ -137,8 +143,13 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def build_safe_opener() -> urllib.request.OpenerDirector:
-    """Build urllib opener with DNS-pinned connections and safe redirect handling."""
-    return urllib.request.build_opener(PinnedHTTPHandler(), PinnedHTTPSHandler(), SafeRedirectHandler())
+    """Build urllib opener with env proxies disabled, DNS-pinned sockets, and safe redirects."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        PinnedHTTPHandler(),
+        PinnedHTTPSHandler(),
+        SafeRedirectHandler(),
+    )
 
 
 def resolve_url(url: str) -> dict[str, Any]:
@@ -215,22 +226,29 @@ GRAD_CONTEXT_RE = re.compile(
 NON_GRAD_DATE_RE = re.compile(r"\b(deadline|last\s*date|closing\s*date|expires?|copyright)\b|©", re.I)
 
 
+CLAUSE_SPLIT_RE = re.compile(
+    r"[\n|;]+|(?=\b(?:deadline|last\s*date|closing\s*date|expires?|copyright)\b)|(?=©)",
+    re.I,
+)
+
+
 def _years_in_grad_context(text: str) -> list[str]:
-    """Return graduation years (2023-2029) that appear in graduation/batch eligibility context."""
+    """Return graduation years (2023-2029) in graduation/batch clauses, ignoring deadline clauses."""
     matched: set[str] = set()
-    for line in text.splitlines():
-        years = BATCH_RE.findall(line)
+    for clause in CLAUSE_SPLIT_RE.split(text):
+        if not clause.strip():
+            continue
+        if NON_GRAD_DATE_RE.search(clause) and not GRAD_CONTEXT_RE.search(clause):
+            continue
+        years = BATCH_RE.findall(clause)
         if not years:
             continue
-        if GRAD_CONTEXT_RE.search(line):
-            matched.update(years)
-        elif not NON_GRAD_DATE_RE.search(line):
-            # Also check 80-char window around each year mention across line breaks
-            for m in BATCH_RE.finditer(line):
-                start = max(0, m.start() - 60)
-                end = min(len(line), m.end() + 60)
-                if GRAD_CONTEXT_RE.search(line[start:end]):
-                    matched.add(m.group(1))
+        for m in BATCH_RE.finditer(clause):
+            start = max(0, m.start() - 60)
+            end = min(len(clause), m.end() + 60)
+            window = clause[start:end]
+            if GRAD_CONTEXT_RE.search(window) and not NON_GRAD_DATE_RE.search(window):
+                matched.add(m.group(1))
     return sorted(matched)
 
 
