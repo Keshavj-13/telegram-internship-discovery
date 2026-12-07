@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import concurrent.futures
 import html as html_lib
+import ipaddress
 import json
 import re
+import socket
 import urllib.error
 import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATE_JSON = BASE_DIR / "chats" / "telegram_channel_state.json"
@@ -48,14 +50,78 @@ SHORTENER_DOMAINS = ("bit.ly", "tinyurl.com", "t.co", "rb.gy", "cutt.ly", "ow.ly
 BAD_REDIRECT_DOMAINS = ("whatsapp.com", "t.me", "telegram.me", "youtube.com", "instagram.com", "facebook.com")
 
 
+def _is_disallowed_ip(ip_str: str) -> bool:
+    """Return True if IP is private, loopback, link-local, multicast, reserved, or unspecified."""
+    addr = ipaddress.ip_address(ip_str)
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def validate_public_http_url(url: str) -> str:
+    """Validate URL scheme and ensure resolved host IPs are public (SSRF protection)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Blocked disallowed URL scheme or host: {url}")
+
+    host = parsed.hostname.strip("[]")
+    try:
+        if _is_disallowed_ip(host):
+            raise ValueError(f"Blocked private/reserved IP address: {host}")
+    except ValueError as exc:
+        if str(exc).startswith("Blocked"):
+            raise
+        # Hostname is not a raw IP literal; resolve via DNS
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except socket.gaierror as gai_err:
+            raise ValueError(f"DNS resolution failed for {host}: {gai_err}") from gai_err
+        if not infos:
+            raise ValueError(f"No DNS records for host: {host}")
+        for info in infos:
+            resolved_ip = info[4][0].split("%")[0]
+            if _is_disallowed_ip(resolved_ip):
+                raise ValueError(f"Blocked DNS resolution to private/reserved IP {resolved_ip} for {host}")
+    return url
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTP redirect handler that validates every redirect hop against SSRF rules."""
+
+    max_redirects = 5
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> urllib.request.Request | None:
+        target = urljoin(req.full_url, newurl)
+        validate_public_http_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
 def resolve_url(url: str) -> dict[str, Any]:
-    """Resolve redirects and check live HTTP status + page title/status signals."""
+    """Resolve redirects safely (SSRF-hardened) and check live HTTP status + closed signals."""
+    try:
+        validate_public_http_url(url)
+    except ValueError as exc:
+        return {
+            "original_url": url,
+            "canonical_url": url,
+            "http_status": 0,
+            "page_title": "",
+            "closed_signal": False,
+            "error": str(exc)[:120],
+        }
+
+    opener = urllib.request.build_opener(SafeRedirectHandler())
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with opener.open(req, timeout=12) as resp:
             final_url = resp.geturl()
             status = resp.status
             body = resp.read(120_000).decode("utf-8", errors="replace")
@@ -98,19 +164,19 @@ def resolve_url(url: str) -> dict[str, Any]:
             "http_status": 0,
             "page_title": "",
             "closed_signal": False,
-            "error": str(exc)[:100],
+            "error": str(exc)[:120],
         }
 
 
 def classify_eligibility(text: str) -> tuple[str, list[str]]:
-    """Distinguish explicitly_eligible (2028), ineligible, and unknown graduation-year."""
+    """Conservatively classify 2028 eligibility: unknown unless 2028 is explicitly stated."""
     years = sorted(set(BATCH_RE.findall(text)))
     low = text.lower()
-    if "2028" in years or "all college students" in low or "current students" in low or "pursuing" in low:
+    if "2028" in years:
         return "explicitly_eligible", years
     if years and "2028" not in years:
         return "ineligible", years
-    if "experienced" in low or "years of experience" in low or "2+ years" in low or "3+ years" in low:
+    if "experienced" in low or "years of experience" in low or "2+ years" in low or "3+ years" in low or "phd only" in low:
         return "ineligible", years
     return "unknown", years
 

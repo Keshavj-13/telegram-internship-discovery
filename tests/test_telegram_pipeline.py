@@ -1,8 +1,12 @@
-"""Unit tests for Telegram channel scraping, classification, and lead extraction."""
+"""Unit and regression tests for Telegram scraping, SSRF safety, eligibility, and persistence."""
 
+import json
 import sys
+import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scrapers"))
@@ -68,7 +72,7 @@ class TestTelegramPipeline(unittest.TestCase):
         self.assertEqual(cls["language"], "en")
         self.assertEqual(cls["activity"], "daily/weekly")
 
-    def test_eligibility_and_deadline_extraction(self) -> None:
+    def test_conservative_eligibility_and_false_positives(self) -> None:
         elig_2028, years_1 = leads.classify_eligibility("Batch Eligible: 2027, 2028 graduates")
         self.assertEqual(elig_2028, "explicitly_eligible")
         self.assertEqual(years_1, ["2027", "2028"])
@@ -76,8 +80,15 @@ class TestTelegramPipeline(unittest.TestCase):
         elig_2027, _ = leads.classify_eligibility("Batch Eligible: 2027 graduates")
         self.assertEqual(elig_2027, "ineligible")
 
-        elig_unk, _ = leads.classify_eligibility("Software Engineering Intern - Bangalore")
-        self.assertEqual(elig_unk, "unknown")
+        # False-positive regression: generic student wording without 2028 must stay unknown
+        for phrase in (
+            "Pursuing B.Tech/B.E. in Computer Science",
+            "Open to current students",
+            "All college students can apply",
+            "Software Engineering Intern - Bangalore",
+        ):
+            elig, _ = leads.classify_eligibility(phrase)
+            self.assertEqual(elig, "unknown", f"Expected unknown for: {phrase}")
 
         self.assertEqual(leads.extract_deadline("Deadline: 20 Dec 2026\nLocation: India"), "20 Dec 2026")
 
@@ -89,6 +100,79 @@ class TestTelegramPipeline(unittest.TestCase):
             }
         )
         self.assertEqual(score, 100)
+
+    def test_ssrf_blocks_private_ips_and_schemes(self) -> None:
+        blocked = [
+            "http://127.0.0.1:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.1/",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+        ]
+        for u in blocked:
+            with self.assertRaises(ValueError, msg=f"Should block {u}"):
+                leads.validate_public_http_url(u)
+            res = leads.resolve_url(u)
+            self.assertEqual(res["http_status"], 0)
+            self.assertIn("Blocked", res["error"])
+
+        # Redirect to loopback must be blocked by SafeRedirectHandler
+        handler = leads.SafeRedirectHandler()
+        req = urllib.request.Request("https://example.com/start")
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1/secret")
+
+    def test_incremental_failure_preserves_cursor(self) -> None:
+        prev = {"last_post_num": 500, "last_post_ts": "2026-12-06T00:00:00+00:00", "consecutive_failures": 1}
+        with mock.patch.object(tg, "rate_limited_get", side_effect=RuntimeError("HTTP 503")):
+            posts, st = tg.fetch_channel_incremental("samplechan", "Sample", prev, max_pages=1, min_interval=0.0)
+        self.assertEqual(posts, [])
+        self.assertEqual(st["status"], "error")
+        self.assertEqual(st["last_post_num"], 500)
+        self.assertEqual(st["consecutive_failures"], 2)
+        self.assertIn("503", st["error"])
+
+    def test_save_outputs_persistence_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_json = tmp_path / "channels.json"
+            out_md = tmp_path / "channels.md"
+            state_json = tmp_path / "state.json"
+
+            p1 = {
+                "id": "a/1",
+                "post_num": 1,
+                "handle": "a",
+                "channel_name": "Chan A",
+                "timestamp": "2026-12-07T10:00:00+00:00",
+                "post_url": "https://t.me/a/1",
+                "text": "Role: SDE Intern 2028",
+                "urls": ["https://example.com/1"],
+                "content_hash": "hash_same",
+            }
+            p2_dup = {
+                "id": "b/1",
+                "post_num": 1,
+                "handle": "b",
+                "channel_name": "Chan B",
+                "timestamp": "2026-12-07T11:00:00+00:00",
+                "post_url": "https://t.me/b/1",
+                "text": "Role: SDE Intern 2028",
+                "urls": ["https://example.com/1"],
+                "content_hash": "hash_same",
+            }
+            with mock.patch.multiple(tg, OUT_JSON=out_json, OUT_MD=out_md, STATE_JSON=state_json):
+                s1 = tg.save_outputs([p1], {"a": {"status": "ok"}})
+                self.assertEqual(s1["total_posts"], 1)
+                self.assertEqual(s1["new_posts"], 1)
+                s2 = tg.save_outputs([p1, p2_dup], {"a": {"status": "ok"}, "b": {"status": "ok"}})
+                self.assertEqual(s2["total_posts"], 2)
+                self.assertEqual(s2["new_posts"], 1)
+                self.assertEqual(s2["unique_content_posts"], 1)
+                self.assertEqual(s2["duplicate_rate_pct"], 50.0)
+                saved = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(len(saved["posts"]), 2)
 
 
 if __name__ == "__main__":
